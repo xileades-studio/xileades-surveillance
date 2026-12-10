@@ -11,25 +11,49 @@ SEUIL_CERT=14       # jours : un certificat qui expire plus tôt est en alerte
 echec=0
 ligne() { printf '| %s | %s | %s |\n' "$1" "$2" "$3"; }
 echo "| Contrôle | Résultat | Détail |"; echo "|---|---|---|"
+# Une page lente ou un certificat illisible ne passe en KO qu'après un second essai,
+# 20 s plus tard : une seule mesure lente venait d'un runner chargé (dette D13 de la
+# DSI, 10/12/2026 : id. le 07/12 à 18 h 10, grana. le 08/12 à 23 h 48, certificat de
+# grana. « illisible » le 01/12, chaque fois vert au passage suivant).
+mesure_page() { curl -sS -o /dev/null -w '%{http_code} %{time_total}' --max-time 20 --retry 2 --retry-delay 5 "https://$1/" 2>&1 || echo "000 0"; }
+page_ok() { local code=${1%% *} t=${1##* }; [[ "$code" =~ ^(2|3) ]] && awk -v t="$t" -v s="$SEUIL_LENT" 'BEGIN{exit !(t<s)}'; }
+lire_cert() { echo | timeout 15 openssl s_client -servername "$1" -connect "$1:443" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2; }
 for h in $HOTES; do
-  r=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}' --max-time 20 --retry 2 --retry-delay 5 "https://$h/" 2>&1) || r="000 0"
+  r=$(mesure_page "$h"); note=""
+  if ! page_ok "$r"; then sleep 20; r2=$(mesure_page "$h"); note=" (1er essai : HTTP ${r%% *} en ${r##* }s)"; r=$r2; fi
   code=${r%% *}; t=${r##* }
-  if [[ "$code" =~ ^(2|3) ]] && awk -v t="$t" -v s="$SEUIL_LENT" 'BEGIN{exit !(t<s)}'; then ligne "$h" "ok" "HTTP $code en ${t}s"
-  else ligne "$h" "**KO**" "HTTP $code en ${t}s"; echec=1; fi
-  fin=$(echo | timeout 15 openssl s_client -servername "$h" -connect "$h:443" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+  if page_ok "$r"; then ligne "$h" "ok" "HTTP $code en ${t}s$note"
+  else ligne "$h" "**KO**" "HTTP $code en ${t}s$note"; echec=1; fi
+  fin=$(lire_cert "$h"); [ -z "$fin" ] && { sleep 20; fin=$(lire_cert "$h"); }
   if [ -n "$fin" ]; then
     jours=$(( ( $(date -d "$fin" +%s) - $(date +%s) ) / 86400 ))
     if [ "$jours" -ge "$SEUIL_CERT" ]; then ligne "$h (certificat)" "ok" "expire dans $jours j"
     else ligne "$h (certificat)" "**KO**" "expire dans $jours j"; echec=1; fi
-  else ligne "$h (certificat)" "**KO**" "illisible"; echec=1; fi
+  else ligne "$h (certificat)" "**KO**" "illisible (deux essais)"; echec=1; fi
 done
+# DNS sur HTTPS, deux résolveurs (dns.google puis Cloudflare), deux tours à 20 s
+# d'écart. Avant le 10/12/2026, une seule requête à dns.google : un échec de la
+# requête se lisait « MX absent » (dette D13 : 05/12, 07/12, 09/12, jamais confirmé
+# au passage suivant). Une requête qui échoue n'est plus un enregistrement absent :
+# seuls tous les résolveurs, aux deux tours, peuvent conclure à une absence.
+doh() {
+  local nom=$1 type=$2 tour url r
+  for tour in 1 2; do
+    for url in "https://dns.google/resolve?name=$nom&type=$type" "https://cloudflare-dns.com/dns-query?name=$nom&type=$type"; do
+      r=$(curl -fsS --max-time 15 -H 'accept: application/dns-json' "$url" 2>/dev/null) || continue
+      # Status 0 = NOERROR ; une réponse sans enregistrement du type demandé ne suffit pas à
+      # conclure tant qu'un autre résolveur n'a pas été interrogé.
+      if echo "$r" | grep -q '"Status": *0' && echo "$r" | grep -q '"Answer"'; then echo "$r"; return 0; fi
+    done
+    [ "$tour" = 1 ] && sleep 20
+  done
+  return 1
+}
 for d in $DOMAINES; do
-  # Résolution par DNS sur HTTPS (dns.google) : indépendante du résolveur du runner.
-  doh() { curl -fsS --max-time 15 "https://dns.google/resolve?name=$1&type=$2" 2>/dev/null; }
-  mx=$(doh "$d" MX | grep -o '"data":"[^"]*"' | head -1 | cut -d'"' -f4)
+  mx=$(doh "$d" MX | grep -o '"data": *"[^"]*"' | head -1 | sed -E 's/.*"data": *"([^"]*)"/\1/')
   spf=$(doh "$d" TXT | grep -c 'v=spf1'); dmarc=$(doh "_dmarc.$d" TXT | grep -c 'v=DMARC1')
   if [ -n "$mx" ] && [ "$spf" -ge 1 ] && [ "$dmarc" -ge 1 ]; then ligne "$d (messagerie)" "ok" "MX, SPF et DMARC présents"
-  else ligne "$d (messagerie)" "**KO**" "MX=${mx:-absent} SPF=$spf DMARC=$dmarc"; echec=1; fi
+  else ligne "$d (messagerie)" "**KO**" "MX=${mx:-absent} SPF=$spf DMARC=$dmarc (deux résolveurs, deux tours)"; echec=1; fi
 done
 for u in $SANTE; do
   nom=${u%%=*}; u=${u#*=}
